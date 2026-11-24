@@ -1,0 +1,49 @@
+# Evidence commands (static analysis only; the driver was never loaded or executed)
+# Run from the directory containing FileLock.sys. r2 project "filelock" was created by the first r2 command.
+# Tools: radare2 (r2, rabin2), openssl, python3 (stdlib only).
+
+## Intake
+stat -c %s FileLock.sys                         # 586232
+sha256sum FileLock.sys                          # 3f4c8f8ddcf2838071ff38099dac9af81935d88b7d62d94b1628b81626b8a353
+rabin2 -I FileLock.sys                          # PE32+ AMD64, subsys Native, PDB path, signed=true
+rabin2 -S FileLock.sys                          # sections (INIT is RWX)
+rabin2 -i FileLock.sys                          # imports (ntoskrnl, FLTMGR, fwpkclnt, NETIO, ksecdd)
+rabin2 -zz FileLock.sys | grep -iE 'device|dosdevices|pdb'
+# Version resource: python3 scan for UTF-16 keys CompanyName/FileDescription/FileVersion/OriginalFilename
+# Authenticode: extract IMAGE_DIRECTORY_ENTRY_SECURITY blob (offset 0x89000, 25080 bytes) then:
+openssl pkcs7 -inform DER -in cert.der -print_certs -noout
+# Section entropy: python3 Shannon entropy per section (max 6.08, no packing)
+
+## Analysis
+r2 -q -c 'aaa; Ps filelock' FileLock.sys
+R='r2 -q -e scr.color=0 -c "Po filelock; <cmd>" FileLock.sys'
+pdf @ entry0 ; pD 0x1360 @ 0x3ff010             # DriverEntry body (0x3ff010)
+axt @ sym.imp.ntoskrnl.exe_IoCreateDevice
+axt @ sym.imp.FLTMGR.SYS_FltCreateCommunicationPort
+pdf @ fcn.00039830                              # port creation, NULL DACL
+psw @ 0x66730                                   # "\eFileLockPort"
+af @ 0x4c590; pdf @ 0x4c590                     # \Driver\vmfilelock init, \VFSFileLock device, MajorFunction table
+psw @ 0x6f090 ; psw @ 0x6f138                   # "\VFSFileLock", "\DosDevices\vmfilelock"
+af @ 0x3eddd0; pdf @ 0x3eddd0                   # ConnectNotify
+af @ 0x3ede10; pdf @ 0x3ede10                   # DisconnectNotify
+af @ 0x3ebc10; pD 8260 @ 0x3ebc10               # MessageNotify dispatcher (switch at 0x3ebdd7, table 0x3edc50, 93 entries)
+# Jump table decoded with python3: target = dword[0x3edc50 + 4*cmd] + 0x10000
+pdf @ fcn.0003d720                              # StartRelate (password check, writes 0x3a2300)
+pdf @ fcn.0003db60                              # KrnlStopRelate
+axt @ 0x3a2300 ; axt @ 0x3a05ec                 # gate globals
+pdf @ fcn.0003f730                              # ZwOpenProcess + ZwTerminateProcess
+pdf @ fcn.0003e4d0                              # kill deny-list (psw @ 0x7cb90 + n*20)
+pdf @ fcn.00012e90                              # copy loop
+pdf @ fcn.00012300 ; pdf @ fcn.00012480 ; pdf @ fcn.000121e0   # write / read / size helpers
+pdf @ fcn.00011cd0                              # delete helper
+pdf @ fcn.00012a20 ; pdf @ fcn.00012900         # rename helpers
+af @ 0x3fac10; af @ 0x3facb0; pdf @ 0x3facb0    # VFS IRP_MJ_DEVICE_CONTROL
+pdf @ fcn.0005c1b0                              # 0x222008 target
+af @ 0x3f2e10; pdf @ 0x3f2e10                   # VFS IRP_MJ_CREATE wrapper
+for f in ZwTerminateProcess ZwOpenProcess ZwDeleteFile ZwWriteFile ZwCreateFile ZwSetInformationFile ...: axt @ sym.imp.ntoskrnl.exe_$f
+agCj ; aflj ; iij                               # call graph -> per-case sink reachability (python3, depth 6)
+
+## Password function verification (StartRelate, fcn.0003d720)
+# ESIL emulation of the real instructions vs. python3 reimplementation:
+aei; aeim; aer r13=<pid>; aer rip=0x3d773; aesu 0x3d831; aer rip=0x3d842; aesu 0x3d8c9; ?v r8
+#   pid 4 -> 0xed26c, 1234 -> 0xecfea, 5678 -> 0xefe6e, 99999 -> 0xecfee, 31337 -> 0xf9a68 (both methods agree)
